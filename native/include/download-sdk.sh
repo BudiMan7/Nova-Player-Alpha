@@ -61,9 +61,24 @@ sdkmanager () {
 	[ -x "$exe" ] || exe="./android-sdk-$os/cmdline-tools/bin/sdkmanager"
 	"$exe" --sdk_root="${ANDROID_HOME}" "$@"
 }
+# The package for API 37 may be called android-37 or android-37.0 (newer platforms use a minor
+# version in the name). Ask sdkmanager what exists instead of guessing, and show the list in the log.
+PLATFORM_PKG="platforms;android-${v_sdk_platform}"
+AVAILABLE=$(sdkmanager --list 2>/dev/null | grep -o "platforms;android-${v_sdk_platform}[0-9.]*" | sort -u || true)
+echo "Available platform packages for API ${v_sdk_platform}: ${AVAILABLE:-none}"
+if ! echo "$AVAILABLE" | grep -qx "$PLATFORM_PKG"; then
+	PLATFORM_PKG=$(echo "$AVAILABLE" | grep -v -- '-ext' | sort -V | tail -1)
+	[ -n "$PLATFORM_PKG" ] || { echo "Error: no SDK platform package found for API ${v_sdk_platform}"; exit 255; }
+	echo "Using $PLATFORM_PKG"
+fi
 echo y | sdkmanager \
-	"platforms;android-${v_sdk_platform}" "build-tools;${v_sdk_build_tools}" \
+	"$PLATFORM_PKG" "build-tools;${v_sdk_build_tools}" \
 	"extras;android;m2repository"
+# AGP looks for platforms/android-<compileSdk>; make that name exist if the package has a minor version.
+if [ ! -d "${ANDROID_HOME}/platforms/android-${v_sdk_platform}" ]; then
+	DIR=$(ls -d "${ANDROID_HOME}/platforms/android-${v_sdk_platform}"* 2>/dev/null | head -1)
+	[ -n "$DIR" ] && ln -s "$DIR" "${ANDROID_HOME}/platforms/android-${v_sdk_platform}"
+fi
 
 # Android NDK (either standalone or installed by SDK)
 if [ -d "android-ndk-${v_ndk}" ]; then
