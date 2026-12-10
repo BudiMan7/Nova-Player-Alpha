@@ -16,8 +16,16 @@ nova-player/
 │       │       ├── mpv/                libmpv implementation: MpvLib (JNI), MpvBackend seam,
 │       │       │                       NativeMpvBackend, MpvExecutor, MpvPlaybackEngine,
 │       │       │                       MpvNames, MpvConstants, MpvEngineConfig
-│       │       └── poc/                throw-away test screen: MainActivity, MpvSurfaceView,
-│       │                               UriResolver
+│       │       ├── settings/           AppSettings, SettingsSchema (one source for UI and mpv mapping)
+│       │       ├── domain/             pure logic: VideoItem, PlayQueue, library, playlists, scanning
+│       │       ├── data/               Room (db/), repositories (repo/), library state, DataStore store
+│       │       ├── platform/           Android adapters: audio focus, service + notification,
+│       │       │                       MediaSession, MediaStore/SAF scanners, thumbnails, permissions
+│       │       ├── app/                NovaApplication, AppContainer (manual DI)
+│       │       ├── ui/                 Compose theme, shared components, Home/Folders/Playlists/
+│       │       │                       Settings/Diagnostics screens, MainActivity
+│       │       └── player/             PlayerActivity, PlayerScreen/Sheets, surface view, PiP,
+│       │                               gesture and orientation rules
 │       └── test/                       JUnit tests + FakeMpvBackend
 ├── native/                             build scripts (from mpv-android, MIT) + build-native.sh
 ├── tools/                              verifiers and host-check scripts
@@ -25,14 +33,14 @@ nova-player/
 └── .github/workflows/build.yml
 ```
 
-Later phases add packages next to these (`data/` Room + DataStore, `library/`, `ui/` Compose, `service/`
-MediaSession) and move `poc/` away. Nothing in `playback/` may import `mpv/`, and nothing outside
+`PlayerController` (playback/) is the process-wide owner of the engine, queue, resume and audio focus;
+screens only observe its StateFlows. Nothing in `playback/` may import `mpv/`, and nothing outside
 `mpv/` may import `MpvLib` - the build stays swappable and testable.
 
 ## Layers
 
 ```
- UI (poc now, Compose later)
+ UI (Compose)
         |  collects StateFlow / SharedFlow, calls suspend functions
  PlaybackEngine  (interface)             <- playback/
         |

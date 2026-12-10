@@ -37,6 +37,7 @@ class NativeMpvBackend(context: Context) : MpvBackend {
 
     override fun getPropertyString(name: String): String? = MpvLib.getPropertyString(name)
     override fun getPropertyBoolean(name: String): Boolean? = MpvLib.getPropertyBoolean(name)
+    override fun getPropertyInt(name: String): Int? = MpvLib.getPropertyInt(name)
 
     override fun attachSurface(surface: Surface): Int = MpvLib.attachSurface(surface)
     override fun detachSurface(): Int = MpvLib.detachSurface()

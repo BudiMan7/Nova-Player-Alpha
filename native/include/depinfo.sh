@@ -6,7 +6,7 @@
 v_sdk=11076708_latest
 v_ndk=r30
 v_ndk_n=30.0.16248370
-v_sdk_platform=36
+v_sdk_platform=37
 v_sdk_build_tools=36.0.0
 
 v_lua=5.2.4

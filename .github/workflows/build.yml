@@ -1,6 +1,6 @@
-name: build-poc
+name: build
 
-# Builds libmpv + the NOVA JNI bridge for arm64-v8a, then the debug APK.
+# Builds libmpv + the NOVA JNI bridge for arm64-v8a, then the debug and release APKs.
 # First run: about 40-80 minutes (FFmpeg and friends are compiled). Later runs reuse the cache
 # and take about 10 minutes. Action versions are the ones upstream mpv-android uses.
 
@@ -45,7 +45,16 @@ jobs:
           python3 -I tools/verify_mpv_constants.py "$RUNNER_TEMP/mpv-src/include/mpv/client.h"
           python3 -I tools/verify_mpv_names.py "$RUNNER_TEMP/mpv-src/DOCS/man" "$RUNNER_TEMP/mpv-src"
 
-      - name: Engine unit tests (no native code needed)
+      - name: Check the database SQL against a real SQLite
+        run: python3 -I tools/verify_room_sql.py app/src/main/java/app/nova/player/data/db/Entities.kt app/src/main/java/app/nova/player/data/db/Daos.kt
+
+      # The Android SDK has to be there before Gradle runs (compileSdk 37 needs platform 37).
+      - name: Android SDK and NDK
+        run: |
+          sudo chown -R "$USER" "$ANDROID_HOME"
+          native/build-native.sh sdk
+
+      - name: Unit tests (no native code needed)
         run: ./gradlew --no-daemon :app:testDebugUnitTest
 
       # ---- native build ----
@@ -55,9 +64,6 @@ jobs:
         with:
           path: native/prefix
           key: native-arm64-${{ hashFiles('native/include/depinfo.sh', 'native/include/download-deps.sh', 'native/scripts/**', 'native/buildall.sh') }}
-
-      - name: Android SDK and NDK
-        run: native/build-native.sh sdk
 
       - name: Build dependencies and libmpv
         if: steps.native-cache.outputs.cache-hit != 'true'
@@ -76,15 +82,15 @@ jobs:
         run: native/build-native.sh jni
 
       # ---- APK ----
-      - name: Build debug APK
-        run: ./gradlew --no-daemon :app:assembleDebug
+      - name: Build debug and release APKs
+        run: ./gradlew --no-daemon :app:assembleDebug :app:assembleRelease
 
       - name: Check APK contents and write report
         run: |
           APK=app/build/outputs/apk/debug/app-debug.apk
           mkdir -p report
           {
-            echo "NOVA PoC build report"
+            echo "NOVA build report"
             echo "commit: $GITHUB_SHA"
             echo; echo "== native libraries inside the APK"
             unzip -l "$APK" | grep 'lib/arm64-v8a/' || true
@@ -95,15 +101,29 @@ jobs:
             echo "mpv $v_mpv ($c_mpv)"; echo "ffmpeg $v_ffmpeg ($c_ffmpeg)"
             echo "libplacebo $v_libplacebo"; echo "libass $v_libass"; echo "dav1d $v_dav1d"
           } | tee report/build-report.txt
+          ls -l app/build/outputs/apk/release/ | tee -a report/build-report.txt
           for lib in libmpv.so libplayer.so libavcodec.so libc++_shared.so; do
             unzip -l "$APK" | grep -q "lib/arm64-v8a/$lib" || { echo "MISSING in APK: $lib"; exit 1; }
           done
 
       - uses: actions/upload-artifact@v7
         with:
-          name: nova-poc-debug-apk
+          name: nova-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
           archive: false
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: nova-release-apk
+          path: app/build/outputs/apk/release/app-release.apk
+          archive: false
+
+      # Needed to read crash traces of the release build (R8 renames classes).
+      - uses: actions/upload-artifact@v7
+        with:
+          name: r8-mapping
+          path: app/build/outputs/mapping/release/mapping.txt
+          if-no-files-found: ignore
 
       - uses: actions/upload-artifact@v7
         if: always()

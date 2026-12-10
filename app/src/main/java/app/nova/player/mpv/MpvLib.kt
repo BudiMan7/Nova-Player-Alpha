@@ -53,7 +53,7 @@ object MpvLib {
     @JvmStatic external fun attachSurface(surface: Surface): Int
     @JvmStatic external fun detachSurface(): Int
 
-    // Implemented natively (property.cpp) but not used by the PoC yet.
+    // Implemented natively (property.cpp). The Double setters are not used yet.
     @JvmStatic external fun getPropertyInt(property: String): Int?
     @JvmStatic external fun setPropertyInt(property: String, value: Int): Int
     @JvmStatic external fun getPropertyDouble(property: String): Double?

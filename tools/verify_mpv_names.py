@@ -37,14 +37,18 @@ def kotlin_objects(text):
 
 
 def has_option(doc, name):
-    return re.search(rf"^``--{re.escape(name)}(=|``)", doc, re.M) is not None
+    # Flag options are documented either as --name or, when "yes" is the default, as --no-name.
+    return re.search(rf"^``--(no-)?{re.escape(name)}(=|``)", doc, re.M) is not None
 
 
 def has_property(doc, options_doc, name):
     # "You can access (almost) all options as properties" (input.rst), so an option counts too.
     if has_option(options_doc, name):
         return True
-    if "/" in name:  # e.g. current-tracks/video/codec is documented as current-tracks/...
+    if "/" in name:
+        # track-list/count is documented verbatim; current-tracks/video/codec as current-tracks/...
+        if re.search(rf"^\s*``{re.escape(name)}``", doc, re.M):
+            return True
         first = name.split("/")[0]
         return re.search(rf"^``{re.escape(first)}/\.\.\.``", doc, re.M) is not None
     # Entries are "``name``" or a combined "``dwidth``, ``dheight``" heading.
@@ -74,6 +78,10 @@ def main():
         checked += 1
         if not has_property(docs["input"], docs["options"], name):
             errors.append(f"property {name} not in input.rst")
+    for _, name in objs.get("MpvTrackField", []):
+        checked += 1
+        if not re.search(rf"``track-list/N/{re.escape(name)}``", docs["input"]):
+            errors.append(f"track field track-list/N/{name} not in input.rst")
     for _, name in objs.get("MpvCmd", []):
         checked += 1
         if not has_command(docs["input"], name):

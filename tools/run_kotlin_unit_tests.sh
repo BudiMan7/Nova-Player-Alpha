@@ -24,21 +24,21 @@ JUNIT=$(ls "$LIB"/junit-4*.jar):$(ls "$LIB"/hamcrest-core-*.jar)
 
 kotlinc() { java -cp "$COMPILER_CP" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflect "$@"; }
 
-# Main code that does not need the Android runtime. The files under poc/ (Activity, views) are
-# compiled only by the real Gradle build.
-MAIN_FILES=$(find "$SRC/main/java/app/nova/player/playback" "$SRC/main/java/app/nova/player/mpv" -name '*.kt' \
+# Main code that does not need the Android runtime. Android-facing code (platform/, app/, ui/, player/) is
+# type-checked by tools/typecheck_android.sh and compiled by the real Gradle build.
+MAIN_FILES=$(find "$SRC/main/java/app/nova/player/domain" "$SRC/main/java/app/nova/player/playback" \
+  "$SRC/main/java/app/nova/player/mpv" "$SRC/main/java/app/nova/player/settings" "$SRC/main/java/app/nova/player/data" "$SRC/main/java/app/nova/player/player/GestureMath.kt" "$SRC/main/java/app/nova/player/player/ScreenPolicies.kt" "$SRC/main/java/app/nova/player/ui/TrackLabels.kt" -name '*.kt' \
+  ! -name 'PreferencesSettingsStore.kt' \
   ! -name 'MpvLib.kt' ! -name 'NativeMpvBackend.kt')
 echo "== compiling main (engine layer)"
-kotlinc -jvm-target 17 -cp "$STDLIB:$COROUTINES:$ANDROID_JAR" -d "$WORK/main" $MAIN_FILES
+kotlinc -jvm-target 17 -cp "$STDLIB:$COROUTINES:$ANDROID_JAR" -d "$WORK/main" $MAIN_FILES "$ROOT/tools/stubs/RoomStubs.kt"
 echo "== compiling the JNI-facing files separately (type check only)"
 kotlinc -jvm-target 17 -cp "$STDLIB:$COROUTINES:$ANDROID_JAR:$WORK/main" -d "$WORK/jni" \
   "$SRC/main/java/app/nova/player/mpv/MpvLib.kt" "$SRC/main/java/app/nova/player/mpv/NativeMpvBackend.kt"
-echo "== type-checking the PoC UI (Activity, views) against the android.jar stubs"
-kotlinc -jvm-target 17 -cp "$STDLIB:$COROUTINES:$ANDROID_JAR:$WORK/main:$WORK/jni" -d "$WORK/poc" \
-  $(find "$SRC/main/java/app/nova/player/poc" -name '*.kt')
 echo "== compiling tests"
 kotlinc -jvm-target 17 -cp "$STDLIB:$COROUTINES:$ANDROID_JAR:$JUNIT:$WORK/main" -d "$WORK/test" \
   $(find "$SRC/test" -name '*.kt')
 echo "== running tests"
 CLASSES=$(cd "$WORK/test" && find . -name '*Test.class' | sed 's#^\./##; s#\.class$##; s#/#.#g')
-java -cp "$STDLIB:$COROUTINES:$JUNIT:$ANDROID_JAR:$WORK/main:$WORK/test" org.junit.runner.JUnitCore $CLASSES
+timeout 300 java -Dnova.export="$WORK/mpv_values.txt" -cp "$STDLIB:$COROUTINES:$JUNIT:$ANDROID_JAR:$WORK/main:$WORK/test" org.junit.runner.JUnitCore $CLASSES
+echo "(exported $(wc -l < "$WORK/mpv_values.txt") option=value pairs to $WORK/mpv_values.txt)"

@@ -9,6 +9,8 @@ class FakeMpvBackend : MpvBackend {
     val calls = mutableListOf<String>()
     val options = linkedMapOf<String, String>()
     val properties = mutableMapOf<String, String>()
+    val intProperties = mutableMapOf<String, Int>()
+    val boolProperties = mutableMapOf<String, Boolean>()
     val observed = mutableListOf<Pair<String, Int>>()
 
     var loadError: String? = null
@@ -47,22 +49,34 @@ class FakeMpvBackend : MpvBackend {
 
     override fun command(args: List<String>): Int { calls += "cmd:" + args.joinToString(" "); return commandResult }
 
+    /** Property names whose `set` is refused (returns an mpv error). */
+    val rejectProperties = mutableSetOf<String>()
+
     override fun setPropertyString(name: String, value: String): Int {
         calls += "set:$name=$value"
+        if (name in rejectProperties) return MpvErrorCode.PROPERTY_ERROR
         properties[name] = value
         return 0
     }
 
     override fun setPropertyBoolean(name: String, value: Boolean): Int {
         calls += "setbool:$name=$value"
+        boolProperties[name] = value
         return 0
+    }
+
+    val intReads = mutableListOf<String>()
+
+    override fun getPropertyInt(name: String): Int? {
+        intReads += name
+        return intProperties[name]
     }
 
     override fun getPropertyString(name: String): String? = properties[name]
 
     override fun getPropertyBoolean(name: String): Boolean? {
         calls += "getbool:$name"
-        if (name != MpvProp.VO_CONFIGURED) return null
+        if (name != MpvProp.VO_CONFIGURED) return boolProperties[name]
         if (neverUnconfigureVo) return true
         return voReads++ < voConfiguredReads
     }

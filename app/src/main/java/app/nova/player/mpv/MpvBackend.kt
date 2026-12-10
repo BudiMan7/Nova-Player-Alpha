@@ -38,6 +38,7 @@ interface MpvBackend {
     fun setPropertyBoolean(name: String, value: Boolean): Int
     fun getPropertyString(name: String): String?
     fun getPropertyBoolean(name: String): Boolean?
+    fun getPropertyInt(name: String): Int?
 
     fun attachSurface(surface: Surface): Int
     fun detachSurface(): Int

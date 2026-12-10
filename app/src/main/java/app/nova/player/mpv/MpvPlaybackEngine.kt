@@ -10,8 +10,15 @@ import app.nova.player.playback.PlaybackError
 import app.nova.player.playback.PlaybackEvent
 import app.nova.player.playback.PlaybackPhase
 import app.nova.player.playback.PlaybackState
+import app.nova.player.playback.AspectMode
+import app.nova.player.playback.TrackList
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -52,12 +59,24 @@ class MpvPlaybackEngine(
     private val _logs = MutableStateFlow<List<LogLine>>(emptyList())
     override val logs: StateFlow<List<LogLine>> = _logs.asStateFlow()
 
+    private val _tracks = MutableStateFlow(TrackList.EMPTY)
+    override val tracks: StateFlow<TrackList> = _tracks.asStateFlow()
+
+    /** Runs follow-up work on the engine thread (track refresh), started from mpv callbacks. */
+    private val scope = CoroutineScope(SupervisorJob() + dispatcher)
+    private val trackRefreshQueued = AtomicBoolean(false)
+    private val propertyReader = object : PropertyReader {
+        override fun string(name: String): String? = backend.getPropertyString(name)
+        override fun int(name: String): Int? = backend.getPropertyInt(name)
+        override fun bool(name: String): Boolean? = backend.getPropertyBoolean(name)
+    }
+
     // ---- engine thread only ----
     private var started = false
     private var released = false
     private var surfaceAttached = false
     private var voDisabledByDetach = false
-    private var pendingSource: String? = null
+    private var pendingLoad: PendingLoad? = null
     private val rejectedOptions = mutableListOf<String>()
 
     private suspend fun <T> onNative(block: () -> T): T = withContext(dispatcher) { block() }
@@ -111,7 +130,9 @@ class MpvPlaybackEngine(
             if (started) backend.destroy()
             started = false
             released = true
-            pendingSource = null
+            pendingLoad = null
+            scope.cancel()
+            _tracks.value = TrackList.EMPTY
             _state.value = PlaybackState(phase = PlaybackPhase.RELEASED)
         }
     }
@@ -137,9 +158,16 @@ class MpvPlaybackEngine(
         }
         _state.update { it.copy(surfaceAttached = true) }
 
-        val pending = pendingSource
-        pendingSource = null
-        if (pending != null) loadNow(pending) else EngineResult.Ok
+        val pending = pendingLoad
+        pendingLoad = null
+        if (pending != null) return@onNative loadNow(pending)
+        // A paused video does not redraw into a new Surface by itself (seen on the Note 30).
+        // A zero-length exact seek makes mpv render the current frame again.
+        val phase = _state.value.phase
+        if (_state.value.paused && (phase == PlaybackPhase.READY || phase == PlaybackPhase.ENDED)) {
+            logIfFailed("redraw seek", backend.command(listOf(MpvCmd.SEEK, "0", "relative+exact")))
+        }
+        EngineResult.Ok
     }
 
     override suspend fun surfaceSizeChanged(width: Int, height: Int): EngineResult = onNative {
@@ -182,28 +210,60 @@ class MpvPlaybackEngine(
 
     // ------------------------------------------------------------------ playback
 
-    override suspend fun load(source: String): EngineResult = onNative {
+    override suspend fun load(source: String, startPositionSec: Double): EngineResult = onNative {
         if (!started) return@onNative notStarted()
         if (source.isBlank()) return@onNative fail(NovaErrorCode.BAD_ARGUMENT, "Empty source")
+        if (startPositionSec.isNaN() || startPositionSec.isInfinite()) {
+            return@onNative fail(NovaErrorCode.BAD_ARGUMENT, "Start position is not a number")
+        }
+        val request = PendingLoad(source, startPositionSec.coerceAtLeast(0.0))
         if (!surfaceAttached) {
-            pendingSource = source
+            pendingLoad = request
+            _tracks.value = TrackList.EMPTY
             _state.update { it.copy(phase = PlaybackPhase.LOADING, error = null, positionSec = 0.0, durationSec = null) }
             return@onNative EngineResult.Ok
         }
-        loadNow(source)
+        loadNow(request)
     }
 
-    private fun loadNow(source: String): EngineResult {
+    private fun loadNow(request: PendingLoad): EngineResult {
+        _tracks.value = TrackList.EMPTY
         _state.update {
             it.copy(phase = PlaybackPhase.LOADING, error = null, positionSec = 0.0, durationSec = null, title = null)
         }
-        val code = backend.command(listOf(MpvCmd.LOADFILE, source, "replace"))
+        resetPerFileState()
+        val command = buildList {
+            add(MpvCmd.LOADFILE)
+            add(request.source)
+            add("replace")
+            if (request.startSec > 0.0) {
+                // index -1 = "append at the end / replace"; the per-file option applies to this file only.
+                add("-1")
+                add("start=" + String.format(Locale.ROOT, "%.3f", request.startSec))
+            }
+        }
+        val code = backend.command(command)
         if (code != MpvErrorCode.SUCCESS) {
             val error = playbackError(code, "Could not start loading the file")
             _state.update { it.copy(phase = PlaybackPhase.ERROR, error = error) }
             return EngineResult.Failure(error)
         }
         return EngineResult.Ok
+    }
+
+    /**
+     * mpv keeps settings between files, which is wrong for a player UI: a speed of 2x, an audio
+     * delay or a track number chosen for the last video must not leak into the next one (a stale
+     * `aid=2` on a file with one audio track would play silence). keep-open also leaves the player
+     * paused after the last file ended.
+     */
+    private fun resetPerFileState() {
+        logIfFailed("pause", backend.setPropertyBoolean(MpvProp.PAUSE, false))
+        logIfFailed("speed", backend.setPropertyString(MpvProp.SPEED, "1.0"))
+        logIfFailed("audio-delay", backend.setPropertyString(MpvProp.AUDIO_DELAY, "0"))
+        logIfFailed("sub-delay", backend.setPropertyString(MpvProp.SUB_DELAY, "0"))
+        logIfFailed("aid", backend.setPropertyString(MpvProp.AID, "auto"))
+        logIfFailed("sid", backend.setPropertyString(MpvProp.SID, "auto"))
     }
 
     override suspend fun setPaused(paused: Boolean): EngineResult = onNative {
@@ -220,6 +280,119 @@ class MpvPlaybackEngine(
         val target = String.format(Locale.ROOT, "%.3f", positionSec.coerceAtLeast(0.0))
         val code = backend.command(listOf(MpvCmd.SEEK, target, "absolute"))
         if (code != MpvErrorCode.SUCCESS) fail(code, "Seek failed") else EngineResult.Ok
+    }
+
+    override suspend fun seekBy(deltaSec: Double): EngineResult = onNative {
+        if (!started) return@onNative notStarted()
+        if (deltaSec.isNaN() || deltaSec.isInfinite()) {
+            return@onNative fail(NovaErrorCode.BAD_ARGUMENT, "Seek amount is not a number")
+        }
+        val code = backend.command(listOf(MpvCmd.SEEK, String.format(Locale.ROOT, "%.3f", deltaSec), "relative"))
+        if (code != MpvErrorCode.SUCCESS) fail(code, "Seek failed") else EngineResult.Ok
+    }
+
+    override suspend fun stop(): EngineResult = onNative {
+        if (!started) return@onNative notStarted()
+        pendingLoad = null
+        val code = backend.command(listOf(MpvCmd.STOP))
+        _tracks.value = TrackList.EMPTY
+        _state.update {
+            it.copy(phase = PlaybackPhase.IDLE, positionSec = 0.0, durationSec = null, title = null, buffering = false, error = null)
+        }
+        if (code != MpvErrorCode.SUCCESS) fail(code, "Could not stop playback") else EngineResult.Ok
+    }
+
+    override suspend fun setSpeed(speed: Double): EngineResult = setString(
+        MpvProp.SPEED, speed, "playback speed",
+    ) { String.format(Locale.ROOT, "%.2f", it.coerceIn(MIN_SPEED, MAX_SPEED)) }
+
+    override suspend fun setVolumePercent(percent: Int): EngineResult = onNative {
+        if (!started) return@onNative notStarted()
+        val code = backend.setPropertyString(MpvProp.VOLUME, percent.coerceIn(0, MAX_VOLUME_PERCENT).toString())
+        if (code != MpvErrorCode.SUCCESS) fail(code, "Could not change the volume") else EngineResult.Ok
+    }
+
+    override suspend fun setLoopFile(enabled: Boolean): EngineResult = onNative {
+        if (!started) return@onNative notStarted()
+        val code = backend.setPropertyString(MpvProp.LOOP_FILE, if (enabled) "inf" else "no")
+        if (code != MpvErrorCode.SUCCESS) fail(code, "Could not change repeat mode") else EngineResult.Ok
+    }
+
+    override suspend fun selectAudioTrack(id: Int?): EngineResult = onNative {
+        if (!started) return@onNative notStarted()
+        val code = backend.setPropertyString(MpvProp.AID, id?.toString() ?: "no")
+        if (code != MpvErrorCode.SUCCESS) fail(code, "Could not select the audio track") else EngineResult.Ok
+    }
+
+    override suspend fun selectSubtitleTrack(id: Int?): EngineResult = onNative {
+        if (!started) return@onNative notStarted()
+        val code = backend.setPropertyString(MpvProp.SID, id?.toString() ?: "no")
+        if (code != MpvErrorCode.SUCCESS) fail(code, "Could not select the subtitle track") else EngineResult.Ok
+    }
+
+    override suspend fun addSubtitleFile(uri: String): EngineResult = onNative {
+        if (!started) return@onNative notStarted()
+        if (uri.isBlank()) return@onNative fail(NovaErrorCode.BAD_ARGUMENT, "Empty subtitle source")
+        val code = backend.command(listOf(MpvCmd.SUB_ADD, uri, "select"))
+        if (code != MpvErrorCode.SUCCESS) fail(code, "Could not load the subtitle file") else EngineResult.Ok
+    }
+
+    override suspend fun setSubtitleDelay(seconds: Double): EngineResult = setString(
+        MpvProp.SUB_DELAY, seconds, "subtitle delay",
+    ) { String.format(Locale.ROOT, "%.3f", it) }
+
+    override suspend fun setAudioDelay(seconds: Double): EngineResult = setString(
+        MpvProp.AUDIO_DELAY, seconds, "audio delay",
+    ) { String.format(Locale.ROOT, "%.3f", it) }
+
+    override suspend fun setAspect(mode: AspectMode): EngineResult = onNative {
+        if (!started) return@onNative notStarted()
+        val (aspect, panscan, keep) = when (mode) {
+            AspectMode.FIT -> Triple("no", "0.0", "yes")
+            AspectMode.FILL -> Triple("no", "1.0", "yes")
+            AspectMode.STRETCH -> Triple("no", "0.0", "no")
+            AspectMode.RATIO_16_9 -> Triple("16:9", "0.0", "yes")
+            AspectMode.RATIO_4_3 -> Triple("4:3", "0.0", "yes")
+            AspectMode.RATIO_21_9 -> Triple("21:9", "0.0", "yes")
+        }
+        var failure: EngineResult = EngineResult.Ok
+        for ((name, value) in listOf(
+            MpvOpt.VIDEO_ASPECT_OVERRIDE to aspect,
+            MpvOpt.PANSCAN to panscan,
+            MpvOpt.KEEPASPECT to keep,
+        )) {
+            val code = backend.setPropertyString(name, value)
+            if (code != MpvErrorCode.SUCCESS && failure.isOk) failure = fail(code, "Could not change the picture size ($name)")
+        }
+        failure
+    }
+
+    override suspend fun applyProperties(properties: List<Pair<String, String>>): EngineResult = onNative {
+        if (!started) return@onNative notStarted()
+        var first: EngineResult.Failure? = null
+        for ((name, value) in properties) {
+            val code = backend.setPropertyString(name, value)
+            if (code != MpvErrorCode.SUCCESS) {
+                val failure = fail(code, "Setting $name=$value was refused")
+                appendLog(MpvLogLevel.ERROR, "nova", failure.error.message)
+                if (first == null) first = failure
+            }
+        }
+        first ?: EngineResult.Ok
+    }
+
+    private suspend fun setString(
+        name: String,
+        value: Double,
+        what: String,
+        format: (Double) -> String,
+    ): EngineResult = onNative {
+        if (!started) return@onNative notStarted()
+        if (value.isNaN() || value.isInfinite()) {
+            return@onNative fail(NovaErrorCode.BAD_ARGUMENT, "The $what is not a number")
+        }
+        val code = backend.setPropertyString(name, format(value))
+        if (code != MpvErrorCode.SUCCESS) fail(code, "Could not change the $what") else EngineResult.Ok
     }
 
     // ------------------------------------------------------------------ diagnostics
@@ -252,6 +425,7 @@ class MpvPlaybackEngine(
         when (name) {
             MpvProp.DURATION -> _state.update { it.copy(durationSec = null) }
             MpvProp.MEDIA_TITLE -> _state.update { it.copy(title = null) }
+            MpvProp.TRACK_LIST -> requestTrackRefresh()
         }
     }
 
@@ -284,10 +458,13 @@ class MpvPlaybackEngine(
 
     override fun onEvent(eventId: Int) {
         when (eventId) {
-            MpvEvent.START_FILE ->
+            MpvEvent.START_FILE -> {
+                _tracks.value = TrackList.EMPTY
                 _state.update { it.copy(phase = PlaybackPhase.LOADING, error = null) }
+            }
             MpvEvent.FILE_LOADED -> {
                 _state.update { it.copy(phase = PlaybackPhase.READY, error = null) }
+                requestTrackRefresh()
                 _events.tryEmit(PlaybackEvent.FileLoaded)
             }
             MpvEvent.PLAYBACK_RESTART -> _events.tryEmit(PlaybackEvent.PlaybackRestarted)
@@ -319,6 +496,17 @@ class MpvPlaybackEngine(
     }
 
     // ------------------------------------------------------------------ helpers
+
+    /** Called on mpv's event thread; the actual reading happens on the engine thread. */
+    private fun requestTrackRefresh() {
+        if (!trackRefreshQueued.compareAndSet(false, true)) return
+        scope.launch {
+            trackRefreshQueued.set(false)
+            if (started && !released) _tracks.value = TrackParser.parse(propertyReader)
+        }
+    }
+
+    private class PendingLoad(val source: String, val startSec: Double)
 
     private fun appendLog(level: Int, prefix: String, text: String) {
         val line = LogLine(clock(), level, prefix, text)
@@ -358,7 +546,10 @@ class MpvPlaybackEngine(
     }
 
     private companion object {
-        const val MAX_LOG_LINES = 300
+        const val MAX_LOG_LINES = 1500
+        const val MIN_SPEED = 0.25
+        const val MAX_SPEED = 4.0
+        const val MAX_VOLUME_PERCENT = 200
 
         val OBSERVED = listOf(
             MpvProp.TIME_POS to MpvFormat.DOUBLE,
@@ -367,6 +558,8 @@ class MpvPlaybackEngine(
             MpvProp.PAUSED_FOR_CACHE to MpvFormat.FLAG,
             MpvProp.EOF_REACHED to MpvFormat.FLAG,
             MpvProp.MEDIA_TITLE to MpvFormat.STRING,
+            // Only "something changed": the list is read property by property on the engine thread.
+            MpvProp.TRACK_LIST to MpvFormat.NONE,
         )
     }
 }

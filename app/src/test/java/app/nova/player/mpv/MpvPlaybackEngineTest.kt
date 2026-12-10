@@ -1,14 +1,18 @@
 package app.nova.player.mpv
 
 import android.view.Surface
+import app.nova.player.playback.AspectMode
 import app.nova.player.playback.EndReason
 import app.nova.player.playback.EngineResult
 import app.nova.player.playback.PlaybackEvent
 import app.nova.player.playback.PlaybackPhase
+import app.nova.player.playback.TrackType
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -69,7 +73,8 @@ class MpvPlaybackEngineTest {
         assertTrue(calls.indexOf("option:gpu-context=android") in 1 until firstInit)
         assertTrue(calls.indexOf("option:hwdec=mediacodec,mediacodec-copy") in 1 until firstInit)
         assertTrue(calls.indexOf("observe:time-pos") > firstInit)
-        assertEquals(6, backend.observed.size)
+        assertEquals(7, backend.observed.size)
+        assertEquals(MpvFormat.NONE, backend.observed.first { it.first == "track-list" }.second)
         assertEquals(MpvFormat.DOUBLE, backend.observed.first { it.first == "time-pos" }.second)
         assertEquals(PlaybackPhase.IDLE, engine.state.value.phase)
     }
@@ -317,11 +322,11 @@ class MpvPlaybackEngineTest {
     @Test
     fun logBufferIsBoundedAndTrimmed() {
         started()
-        repeat(500) { engine.onLog("cplayer", MpvLogLevel.INFO, "line $it\n") }
+        repeat(2000) { engine.onLog("cplayer", MpvLogLevel.INFO, "line $it\n") }
         val logs = engine.logs.value
-        assertEquals(300, logs.size)
-        assertEquals("line 499", logs.last().text)
-        assertEquals("line 200", logs.first().text)
+        assertEquals(1500, logs.size)
+        assertEquals("line 1999", logs.last().text)
+        assertEquals("line 500", logs.first().text)
     }
 
     // ---- release ----
@@ -346,5 +351,256 @@ class MpvPlaybackEngineTest {
         assertEquals("android", options["gpu-context"])
         assertEquals("yes", options["opengl-es"])
         assertEquals("no", options["force-window"])
+    }
+
+    @Test
+    fun reattachWhilePausedForcesARedraw() = runBlocking {
+        startedWithSurface()
+        engine.onEvent(MpvEvent.FILE_LOADED)
+        engine.detachSurface()
+        backend.calls.clear()
+        engine.attachSurface(surface)
+        assertTrue(backend.calls.contains("cmd:seek 0 relative+exact"))
+    }
+
+    // ---- Phase 2: richer playback control ----
+
+    @Test
+    fun loadWithStartPositionPassesTheStartOption() {
+        startedWithSurface()
+        runBlocking { assertTrue(engine.load("content://x", 125.5).isOk) }
+        assertTrue(backend.calls.contains("cmd:loadfile content://x replace -1 start=125.500"))
+    }
+
+    @Test
+    fun loadResetsPerFileSettingsBeforeLoadfile() {
+        startedWithSurface()
+        runBlocking { engine.load("content://x") }
+        val load = backend.calls.indexOf("cmd:loadfile content://x replace")
+        assertTrue(load > 0)
+        for (expected in listOf(
+            "setbool:pause=false", "set:speed=1.0", "set:audio-delay=0", "set:sub-delay=0", "set:aid=auto", "set:sid=auto",
+        )) {
+            val at = backend.calls.indexOf(expected)
+            assertTrue("$expected must run before loadfile", at in 0 until load)
+        }
+    }
+
+    @Test
+    fun aQueuedLoadKeepsItsStartPosition() {
+        started()
+        runBlocking {
+            engine.load("content://queued", 42.0)
+            assertEquals(PlaybackPhase.LOADING, engine.state.value.phase)
+            engine.attachSurface(surface)
+        }
+        assertTrue(backend.calls.contains("cmd:loadfile content://queued replace -1 start=42.000"))
+    }
+
+    @Test
+    fun loadRejectsANonFiniteStartPosition() {
+        startedWithSurface()
+        runBlocking {
+            assertTrue(engine.load("content://x", Double.NaN) is EngineResult.Failure)
+            assertTrue(engine.load("content://x", Double.POSITIVE_INFINITY) is EngineResult.Failure)
+        }
+        assertFalse(backend.calls.any { it.startsWith("cmd:loadfile") })
+    }
+
+    @Test
+    fun seekByIssuesARelativeSeek() {
+        started()
+        runBlocking {
+            assertTrue(engine.seekBy(-10.0).isOk)
+            assertTrue(engine.seekBy(30.0).isOk)
+            assertTrue(engine.seekBy(Double.NaN) is EngineResult.Failure)
+        }
+        assertTrue(backend.calls.contains("cmd:seek -10.000 relative"))
+        assertTrue(backend.calls.contains("cmd:seek 30.000 relative"))
+        assertEquals(2, backend.calls.count { it.startsWith("cmd:seek") })
+    }
+
+    @Test
+    fun speedIsClampedToTheSupportedRange() {
+        started()
+        runBlocking {
+            engine.setSpeed(8.0); engine.setSpeed(0.1); engine.setSpeed(1.25)
+        }
+        assertTrue(backend.calls.contains("set:speed=4.00"))
+        assertTrue(backend.calls.contains("set:speed=0.25"))
+        assertTrue(backend.calls.contains("set:speed=1.25"))
+    }
+
+    @Test
+    fun volumeIsClampedAndLoopTogglesBetweenInfAndNo() {
+        started()
+        runBlocking {
+            engine.setVolumePercent(250); engine.setVolumePercent(-5); engine.setVolumePercent(120)
+            engine.setLoopFile(true); engine.setLoopFile(false)
+        }
+        assertTrue(backend.calls.contains("set:volume=200"))
+        assertTrue(backend.calls.contains("set:volume=0"))
+        assertTrue(backend.calls.contains("set:volume=120"))
+        assertTrue(backend.calls.contains("set:loop-file=inf"))
+        assertTrue(backend.calls.contains("set:loop-file=no"))
+    }
+
+    @Test
+    fun trackSelectionUsesIdsAndNoForOff() {
+        started()
+        runBlocking {
+            engine.selectAudioTrack(2); engine.selectAudioTrack(null)
+            engine.selectSubtitleTrack(3); engine.selectSubtitleTrack(null)
+        }
+        assertTrue(backend.calls.contains("set:aid=2"))
+        assertTrue(backend.calls.contains("set:aid=no"))
+        assertTrue(backend.calls.contains("set:sid=3"))
+        assertTrue(backend.calls.contains("set:sid=no"))
+    }
+
+    @Test
+    fun addSubtitleFileSelectsIt() {
+        started()
+        runBlocking {
+            assertTrue(engine.addSubtitleFile("content://subs/1").isOk)
+            assertTrue(engine.addSubtitleFile(" ") is EngineResult.Failure)
+        }
+        assertTrue(backend.calls.contains("cmd:sub-add content://subs/1 select"))
+        assertEquals(1, backend.calls.count { it.startsWith("cmd:sub-add") })
+    }
+
+    @Test
+    fun delaysAreWrittenWithADotWhateverTheLocale() {
+        started()
+        val old = java.util.Locale.getDefault()
+        java.util.Locale.setDefault(java.util.Locale("id", "ID"))
+        try {
+            runBlocking { engine.setSubtitleDelay(-0.5); engine.setAudioDelay(1.25) }
+        } finally {
+            java.util.Locale.setDefault(old)
+        }
+        assertTrue(backend.calls.contains("set:sub-delay=-0.500"))
+        assertTrue(backend.calls.contains("set:audio-delay=1.250"))
+    }
+
+    @Test
+    fun everyAspectModeSetsAspectPanscanAndKeepaspect() {
+        started()
+        val expected = mapOf(
+            AspectMode.FIT to Triple("no", "0.0", "yes"),
+            AspectMode.FILL to Triple("no", "1.0", "yes"),
+            AspectMode.STRETCH to Triple("no", "0.0", "no"),
+            AspectMode.RATIO_16_9 to Triple("16:9", "0.0", "yes"),
+            AspectMode.RATIO_4_3 to Triple("4:3", "0.0", "yes"),
+            AspectMode.RATIO_21_9 to Triple("21:9", "0.0", "yes"),
+        )
+        for ((mode, want) in expected) {
+            runBlocking { assertTrue(engine.setAspect(mode).isOk) }
+            assertEquals(mode.name, want.first, backend.properties["video-aspect-override"])
+            assertEquals(mode.name, want.second, backend.properties["panscan"])
+            assertEquals(mode.name, want.third, backend.properties["keepaspect"])
+        }
+    }
+
+    @Test
+    fun applyPropertiesTriesEverythingAndReportsTheFirstRefusal() {
+        started()
+        backend.rejectProperties += "sub-pos"
+        val result = runBlocking {
+            engine.applyProperties(listOf("deband" to "yes", "sub-pos" to "90", "sub-scale" to "1.2"))
+        }
+        assertTrue(result is EngineResult.Failure)
+        assertTrue((result as EngineResult.Failure).error.message.contains("sub-pos"))
+        assertEquals("yes", backend.properties["deband"])
+        assertEquals("1.2", backend.properties["sub-scale"])
+        assertTrue(engine.logs.value.any { it.text.contains("sub-pos") })
+    }
+
+    @Test
+    fun applyPropertiesBeforeStartFails() {
+        val result = runBlocking { engine.applyProperties(listOf("deband" to "yes")) }
+        assertTrue(result is EngineResult.Failure)
+        assertTrue(backend.calls.isEmpty())
+    }
+
+    @Test
+    fun stopClosesTheFileAndClearsTracks() {
+        startedWithSurface()
+        backend.intProperties["track-list/count"] = 1
+        backend.properties["track-list/0/type"] = "audio"
+        backend.intProperties["track-list/0/id"] = 1
+        runBlocking {
+            engine.load("content://x")
+            backend.listener!!.onEvent(MpvEvent.FILE_LOADED)
+            withTimeout(2000) { engine.tracks.first { it.tracks.isNotEmpty() } }
+            assertTrue(engine.stop().isOk)
+        }
+        assertTrue(backend.calls.contains("cmd:stop"))
+        assertEquals(PlaybackPhase.IDLE, engine.state.value.phase)
+        assertTrue(engine.tracks.value.tracks.isEmpty())
+    }
+
+    @Test
+    fun theTrackListIsReadWhenMpvReportsAChange() {
+        started()
+        backend.intProperties["track-list/count"] = 3
+        backend.properties["track-list/0/type"] = "video"
+        backend.intProperties["track-list/0/id"] = 1
+        backend.properties["track-list/1/type"] = "audio"
+        backend.intProperties["track-list/1/id"] = 1
+        backend.properties["track-list/1/lang"] = "eng"
+        backend.boolProperties["track-list/1/selected"] = true
+        backend.properties["track-list/2/type"] = "sub"
+        backend.intProperties["track-list/2/id"] = 1
+        backend.properties["track-list/2/title"] = "Forced"
+        backend.boolProperties["track-list/2/forced"] = true
+        backend.listener!!.onProperty(MpvProp.TRACK_LIST)
+        val tracks = runBlocking { withTimeout(2000) { engine.tracks.first { it.tracks.size == 3 } } }
+        assertEquals(listOf(TrackType.VIDEO, TrackType.AUDIO, TrackType.SUBTITLE), tracks.tracks.map { it.type })
+        assertEquals("eng", tracks.selectedAudio?.language)
+        assertTrue(tracks.subtitles.single().isForced)
+        assertTrue(tracks.hasMovingVideo)
+    }
+
+    @Test
+    fun aNewFileClearsTheOldTrackList() {
+        started()
+        backend.intProperties["track-list/count"] = 1
+        backend.properties["track-list/0/type"] = "audio"
+        backend.intProperties["track-list/0/id"] = 7
+        backend.listener!!.onProperty(MpvProp.TRACK_LIST)
+        runBlocking { withTimeout(2000) { engine.tracks.first { it.tracks.isNotEmpty() } } }
+        backend.listener!!.onEvent(MpvEvent.START_FILE)
+        assertTrue(engine.tracks.value.tracks.isEmpty())
+    }
+
+    @Test
+    fun manyChangeNotificationsAreCoalescedIntoOneRead() {
+        started()
+        backend.intProperties["track-list/count"] = 0
+        // Keep the engine thread busy so that all 50 notifications arrive before any read happens.
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val gate = java.util.concurrent.CountDownLatch(1)
+        kotlinx.coroutines.CoroutineScope(executor.dispatcher).launch {
+            entered.countDown()
+            gate.await()
+        }
+        assertTrue(entered.await(2, java.util.concurrent.TimeUnit.SECONDS))
+        repeat(50) { backend.listener!!.onProperty(MpvProp.TRACK_LIST) }
+        gate.countDown()
+        runBlocking { engine.diagnostics() } // barrier: everything queued before it has run
+        assertEquals(1, backend.intReads.count { it == "track-list/count" })
+    }
+
+    @Test
+    fun releaseCancelsPendingTrackRefreshesWithoutTouchingTheBackend() {
+        started()
+        backend.intProperties["track-list/count"] = 1
+        backend.properties["track-list/0/type"] = "audio"
+        backend.intProperties["track-list/0/id"] = 1
+        runBlocking { engine.release() }
+        backend.listener?.onProperty(MpvProp.TRACK_LIST) // listener is null after release; must not crash
+        runBlocking { engine.diagnostics() }
+        assertTrue(engine.tracks.value.tracks.isEmpty())
     }
 }

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- app_name comes from the build type (NOVA / NOVA Debug) -->
+    <string name="channel_playback">Playback</string>
+    <string name="action_previous">Previous</string>
+    <string name="action_pause">Pause</string>
+    <string name="action_play">Play</string>
+    <string name="action_next">Next</string>
+    <string name="action_close">Close</string>
+    <string name="pip_title">NOVA</string>
+</resources>

@@ -22,3 +22,9 @@ checked against the exact source trees. The licence of the combined libmpv + FFm
 * Using the APK yourself: no obligation.
 * Giving the APK to others: you must offer the corresponding source of the GPL parts and the NOVA source under a GPL-compatible licence, **or** rebuild with LGPL settings (no `--enable-gpl`, mpv `-Dgpl=false`), accepting that some filters/codecs disappear.
 * NOVA's own code has no licence assigned yet; that decision is open until distribution is planned.
+
+## App libraries and assets
+
+* AndroidX (Compose, Material 3, Lifecycle, Navigation, Room, DataStore), Kotlin, kotlinx.coroutines: Apache-2.0.
+* Icons in `app/src/main/res/drawable` (`ic_*.xml`, except the launcher foreground) are from Google's **Material Design Icons**, Apache-2.0.
+* `tools/stubs/` are small hand-written stand-ins of library signatures used only for checking on the authoring machine; they are not part of the app.
