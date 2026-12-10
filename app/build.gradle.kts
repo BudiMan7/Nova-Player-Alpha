@@ -48,6 +48,7 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
+        resValues = true // needed for the per-build-type app_name
     }
 
     compileOptions {
